@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
-# Apaga da pasta com hash do bucket (ex.: assets/) os objetos que não estão no
-# build atual e têm mais de N dias. Nunca toca um arquivo do build atual.
+# Limpa a pasta com hash do bucket (ex.: assets/): apaga o arquivo que está fora
+# do build há mais de N dias. Nunca toca um arquivo do build atual.
 #
 # Uso: cleanup-hashed.sh <bucket> <pasta_local_do_build> <pasta_com_hash> <dias>
 #   ex.: cleanup-hashed.sh hub-front-stg ./dist assets 30
 #
+# A data em que cada arquivo saiu do build fica no próprio bucket, em
+# .deploy/superseded.tsv (uma linha "chave<TAB>epoch"). O LastModified do objeto
+# não serve para isso: ele diz quando o arquivo subiu pela última vez, e num
+# front com deploy raro o build anterior inteiro já teria mais de N dias no
+# deploy seguinte. Sem o arquivo de estado (primeiro deploy, ou estado perdido),
+# todo arquivo fora do build passa a contar a partir de agora.
+#
 # Sai sem apagar nada quando a pasta com hash não foi informada, não existe no
-# build ou está vazia. Variável opcional: CLEANUP_DRY_RUN=true só lista.
+# build ou está vazia.
+#
+# Variáveis opcionais:
+#   CLEANUP_DRY_RUN=true  só lista; não apaga nem grava o estado
+#   CLEANUP_NOW=<epoch>   o "agora" da conta (para teste)
 set -euo pipefail
+
+STATE_KEY=".deploy/superseded.tsv"
 
 bucket="${1:?bucket}"
 dist="${2:?pasta do build}"
@@ -43,50 +56,79 @@ if [ ! -s "$work/current" ]; then
   exit 0
 fi
 
-cutoff=$(( $(date +%s) - days * 86400 ))
+now="${CLEANUP_NOW:-$(date +%s)}"
+cutoff=$(( now - days * 86400 ))
 
-# Lista o prefixo página por página e guarda as chaves mais velhas que o corte.
-: > "$work/old"
-token=""
-pages=0
-listed=0
-while :; do
-  args=(s3api list-objects-v2 --bucket "$bucket" --prefix "$hashed/" --max-keys 1000 --no-paginate --output json)
-  if [ -n "$token" ]; then
-    args+=(--continuation-token "$token")
-  fi
-  aws "${args[@]}" > "$work/page.json"
-  pages=$((pages + 1))
-  listed=$((listed + $(jq '.Contents // [] | length' "$work/page.json")))
+# Escreve em stdout as chaves do bucket que começam com o prefixo, página por página.
+list_keys() {
+  local prefix="$1" token="" args
+  while :; do
+    args=(s3api list-objects-v2 --bucket "$bucket" --prefix "$prefix" --max-keys 1000 --no-paginate --output json)
+    if [ -n "$token" ]; then
+      args+=(--continuation-token "$token")
+    fi
+    aws "${args[@]}" > "$work/page.json"
+    jq -r '.Contents // [] | .[].Key' "$work/page.json"
+    token="$(jq -r 'if .IsTruncated then .NextContinuationToken // "" else "" end' "$work/page.json")"
+    if [ -z "$token" ]; then
+      break
+    fi
+  done
+}
 
-  # LastModified vem como 2026-12-18T10:00:00+00:00 ou 2026-12-18T10:00:00.000Z.
-  jq -r --argjson cutoff "$cutoff" '
-    .Contents // [] | .[]
-    | select((.LastModified | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601) < $cutoff)
-    | .Key' "$work/page.json" >> "$work/old"
+list_keys "$hashed/" > "$work/listed"
+LC_ALL=C sort -u "$work/listed" > "$work/bucket"
 
-  token="$(jq -r '.NextContinuationToken // empty' "$work/page.json")"
-  truncated="$(jq -r '.IsTruncated // false' "$work/page.json")"
-  if [ "$truncated" != "true" ] || [ -z "$token" ]; then
-    break
-  fi
-done
+# Fora do build = está no bucket e não está no build atual.
+LC_ALL=C comm -23 "$work/bucket" "$work/current" > "$work/orphans"
 
-# Candidatos = velhos que não estão no build atual.
-LC_ALL=C sort -u "$work/old" > "$work/old.sorted"
-LC_ALL=C comm -23 "$work/old.sorted" "$work/current" > "$work/delete"
-total=$(wc -l < "$work/delete" | tr -d ' ')
+# Estado do deploy anterior: quando cada arquivo saiu do build.
+: > "$work/state"
+has_state=false
+list_keys "$STATE_KEY" > "$work/state.listed"
+if grep -qxF "$STATE_KEY" "$work/state.listed"; then
+  has_state=true
+  aws s3api get-object --bucket "$bucket" --key "$STATE_KEY" "$work/state" > /dev/null
+fi
 
-echo "Limpeza de s3://$bucket/$hashed/: $listed objetos em $pages página(s), $(wc -l < "$work/current" | tr -d ' ') no build atual, $total para apagar (mais de $days dias e fora do build)."
+# Quem já estava no estado mantém a data; quem saiu do build agora ganha a de agora.
+# Linha do estado sem epoch válido é ignorada (o arquivo volta a contar de agora).
+awk -F'\t' -v now="$now" -v state="$work/state" '
+  BEGIN {
+    while ((getline line < state) > 0) {
+      split(line, f, "\t")
+      if (f[2] ~ /^[0-9]+$/) since[f[1]] = f[2]
+    }
+  }
+  { print $0 "\t" (($0 in since) ? since[$0] : now) }
+' "$work/orphans" > "$work/marked"
 
-if [ "$total" -eq 0 ]; then
+awk -F'\t' -v cutoff="$cutoff" '$2 <  cutoff { print $1 }' "$work/marked" > "$work/delete"
+awk -F'\t' -v cutoff="$cutoff" '$2 >= cutoff'              "$work/marked" > "$work/keep"
+
+count() { wc -l < "$1" | tr -d ' '; }
+total=$(count "$work/delete")
+fresh=$(awk -F'\t' -v now="$now" '$2 == now' "$work/marked" | wc -l | tr -d ' ')
+
+echo "Limpeza de s3://$bucket/$hashed/: $(count "$work/bucket") no bucket, $(count "$work/current") no build atual, $(count "$work/orphans") fora do build ($fresh desde agora), $total para apagar (fora do build há mais de $days dias)."
+
+if [ "$total" -gt 0 ]; then
+  sed 's/^/  apagar: /' "$work/delete"
+fi
+
+if [ "${CLEANUP_DRY_RUN:-false}" = "true" ]; then
+  echo "CLEANUP_DRY_RUN=true: nada foi apagado e o estado não foi gravado."
   exit 0
 fi
 
-sed 's/^/  apagar: /' "$work/delete"
+# O estado vai antes do delete: se a gravação falhar, nada é apagado. Se o delete
+# falhar depois, o arquivo que sobrou volta a contar de agora no próximo deploy.
+if [ -s "$work/keep" ] || [ "$has_state" = "true" ]; then
+  aws s3api put-object --bucket "$bucket" --key "$STATE_KEY" --body "$work/keep" \
+    --content-type "text/plain" --cache-control "no-store" > /dev/null
+fi
 
-if [ "${CLEANUP_DRY_RUN:-false}" = "true" ]; then
-  echo "CLEANUP_DRY_RUN=true: nada foi apagado."
+if [ "$total" -eq 0 ]; then
   exit 0
 fi
 
@@ -95,10 +137,11 @@ split -l 1000 "$work/delete" "$work/batch."
 for batch in "$work"/batch.*; do
   jq -R -s '{Objects: (split("\n") | map(select(length > 0)) | map({Key: .})), Quiet: true}' "$batch" > "$work/req.json"
   aws s3api delete-objects --bucket "$bucket" --delete "file://$work/req.json" --output json > "$work/resp.json"
-  errors=$(jq '.Errors // [] | length' "$work/resp.json")
+  # Com Quiet e sem erro a resposta pode vir vazia; -s trata isso como zero erros.
+  errors=$(jq -s 'map(.Errors // []) | add // [] | length' "$work/resp.json")
   if [ "$errors" -gt 0 ]; then
     echo "::error::delete-objects devolveu $errors erro(s):"
-    jq -r '.Errors[] | "  \(.Key): \(.Code) \(.Message)"' "$work/resp.json"
+    jq -r '.Errors // [] | .[] | "  \(.Key): \(.Code) \(.Message)"' "$work/resp.json"
     exit 1
   fi
 done
