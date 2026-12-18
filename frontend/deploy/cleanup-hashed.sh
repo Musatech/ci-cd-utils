@@ -49,8 +49,19 @@ fi
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# Chaves do build atual, no formato do bucket (assets/nome-hash.js).
-(cd "$local_dir" && find . -type f | sed "s|^\./|$hashed/|") | LC_ALL=C sort -u > "$work/current"
+# As listas são uma chave por linha e o estado separa por TAB. Um nome com TAB ou
+# quebra de linha embaralharia as chaves, então com um nome assim nada é limpo.
+skip_odd_names() {
+  echo "::warning::Há arquivo com TAB ou quebra de linha no nome em '$hashed/': limpeza pulada."
+  exit 0
+}
+if [ -n "$(find -L "$local_dir" -name $'*[\t\r\n]*' -print -quit)" ]; then
+  skip_odd_names
+fi
+
+# Chaves do build atual, no formato do bucket (assets/nome-hash.js). O -L segue
+# link simbólico, como o aws s3 sync faz ao subir.
+(cd "$local_dir" && find -L . -type f | sed "s|^\./|$hashed/|") | LC_ALL=C sort -u > "$work/current"
 if [ ! -s "$work/current" ]; then
   echo "A pasta '$hashed/' do build está vazia: nada a limpar."
   exit 0
@@ -68,6 +79,9 @@ list_keys() {
       args+=(--continuation-token "$token")
     fi
     aws "${args[@]}" > "$work/page.json"
+    if jq -e '[.Contents // [] | .[].Key | select(test("[\t\r\n]"))] | length > 0' "$work/page.json" > /dev/null; then
+      : > "$work/odd"
+    fi
     jq -r '.Contents // [] | .[].Key' "$work/page.json"
     token="$(jq -r 'if .IsTruncated then .NextContinuationToken // "" else "" end' "$work/page.json")"
     if [ -z "$token" ]; then
@@ -77,6 +91,9 @@ list_keys() {
 }
 
 list_keys "$hashed/" > "$work/listed"
+if [ -e "$work/odd" ]; then
+  skip_odd_names
+fi
 LC_ALL=C sort -u "$work/listed" > "$work/bucket"
 
 # Fora do build = está no bucket e não está no build atual.

@@ -207,5 +207,20 @@ setup; build_file static/js/main.new.js; obj static/js/main.new.js; obj static/j
 run_at "$T0" my-bucket "$tmp/dist" /static/ 30
 check "12. '/static/' normalizado" '[ "$rc" -eq 0 ] && [ "$(cat "$FAKE_DELETED")" = "static/js/main.old.js" ] && has static/js/main.new.js'
 
+# --- 13. link simbólico no build: o sync sobe o arquivo, então ele é do build ---------
+setup; build_file assets/a.js; obj assets/a.js; echo x > "$tmp/dist/real.js"; ln -s ../real.js "$tmp/dist/assets/link.js"
+obj assets/link.js; state assets/link.js 1
+run_at "$T0" my-bucket "$tmp/dist" assets 30
+check "13. arquivo que é link no build não é apagado" '[ "$rc" -eq 0 ] && has assets/link.js && [ ! -s "$FAKE_DELETED" ]'
+
+# --- 14. nome com TAB: a limpeza é pulada inteira ----------------------------------------
+tab="$(printf '\t')"
+setup; build_file assets/x; obj assets/x; obj "assets/x${tab}1"; obj assets/old.js; state assets/old.js 1
+run_at "$T0" my-bucket "$tmp/dist" assets 30
+check "14. chave com TAB no bucket: nada apagado, estado intacto" '[ "$rc" -eq 0 ] && has assets/x && has assets/old.js && grep -q "limpeza pulada" "$tmp/out" && ! grep -q "put-object\|delete-objects" "$FAKE_LOG"'
+setup; build_file assets/a.js; build_file "assets/b${tab}c.js"; obj assets/old.js; state assets/old.js 1
+run_at "$T0" my-bucket "$tmp/dist" assets 30
+check "14. arquivo com TAB no build: nenhuma chamada à AWS" '[ "$rc" -eq 0 ] && has assets/old.js && [ ! -s "$FAKE_LOG" ]'
+
 echo
 if [ "$fails" -eq 0 ]; then echo "Todos os testes passaram."; else echo "$fails teste(s) falharam."; exit 1; fi
