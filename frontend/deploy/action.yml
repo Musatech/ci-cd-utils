@@ -29,6 +29,15 @@ inputs:
   enable_cloudfront_invalidation:
     description: "Enable CloudFront cache invalidation (will auto-discover distribution)"
     default: true
+  hashed_folder:
+    description: >-
+      Pasta do build com hash no nome dos arquivos (assets no Vite, static no CRA).
+      Vai com cache de um ano e é a única pasta que a limpeza toca. Vazio: tudo vai
+      com no-cache e nada é limpo. Pasta ausente no build: o mesmo.
+    default: "assets"
+  retention_days:
+    description: "Dias que um arquivo da pasta com hash fica no bucket depois de sair do build"
+    default: "30"
 
 runs:
   using: "composite"
@@ -57,24 +66,104 @@ runs:
         aws-secret-access-key: ${{ inputs.aws_secret_access_key }}
         aws-region: ${{ inputs.aws_region }}
 
-    - name: Deploy files to S3 bucket
+    - name: Check deploy inputs
       shell: bash
-      run: aws s3 sync ./${{ inputs.dist_folder }} s3://${{ inputs.bucket_name }}/ --delete
+      env:
+        DIST: ${{ inputs.dist_folder }}
+        RETENTION_DAYS: ${{ inputs.retention_days }}
+      run: |
+        if [ ! -d "./$DIST" ]; then
+          echo "::error::Pasta do build não existe: ./$DIST"
+          exit 1
+        fi
+        if ! [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]] || [ "$RETENTION_DAYS" -lt 1 ]; then
+          echo "::error::retention_days inválido: '$RETENTION_DAYS' (use um inteiro >= 1)"
+          exit 1
+        fi
+
+    # Ordem: assets com hash, depois o resto, por fim o index.html (o ponteiro da
+    # versão). Sem --delete: a versão anterior fica no bucket para quem ainda a usa.
+    - name: Upload hashed assets (cache de um ano)
+      shell: bash
+      env:
+        DIST: ${{ inputs.dist_folder }}
+        HASHED: ${{ inputs.hashed_folder }}
+        BUCKET: ${{ inputs.bucket_name }}
+      run: |
+        HASHED="${HASHED#/}"; HASHED="${HASHED%/}"
+        if [ -n "$HASHED" ] && [ -d "./$DIST/$HASHED" ]; then
+          aws s3 sync "./$DIST/$HASHED" "s3://$BUCKET/$HASHED/" --no-progress \
+            --cache-control "public, max-age=31536000, immutable"
+        else
+          echo "Sem pasta com hash ('$HASHED') no build: tudo vai com no-cache."
+        fi
+
+    - name: Upload other files (no-cache)
+      shell: bash
+      env:
+        DIST: ${{ inputs.dist_folder }}
+        HASHED: ${{ inputs.hashed_folder }}
+        BUCKET: ${{ inputs.bucket_name }}
+      run: |
+        HASHED="${HASHED#/}"; HASHED="${HASHED%/}"
+        excludes=(--exclude "index.html")
+        if [ -n "$HASHED" ] && [ -d "./$DIST/$HASHED" ]; then
+          excludes+=(--exclude "$HASHED/*")
+        fi
+        aws s3 sync "./$DIST" "s3://$BUCKET/" --no-progress "${excludes[@]}" \
+          --cache-control "no-cache"
+
+    - name: Upload index.html (no-cache, por último)
+      shell: bash
+      env:
+        DIST: ${{ inputs.dist_folder }}
+        BUCKET: ${{ inputs.bucket_name }}
+      run: |
+        if [ -f "./$DIST/index.html" ]; then
+          aws s3 cp "./$DIST/index.html" "s3://$BUCKET/index.html" --no-progress \
+            --cache-control "no-cache"
+        else
+          echo "::warning::O build não tem index.html na raiz."
+        fi
 
     - name: Auto-discover and invalidate CloudFront cache
       if: ${{ inputs.enable_cloudfront_invalidation == true || inputs.enable_cloudfront_invalidation == 'true' }}
       shell: bash
+      env:
+        BUCKET: ${{ inputs.bucket_name }}
+        REGION: ${{ inputs.aws_region }}
       run: |
-        echo "🔍 Searching for CloudFront distribution using bucket: ${{ inputs.bucket_name }}"
+        echo "🔍 Searching for CloudFront distribution using bucket: $BUCKET"
 
-        DISTRIBUTION_ID=$(aws cloudfront list-distributions --query "DistributionList.Items[?Origins.Items[?DomainName=='${{ inputs.bucket_name }}.s3.amazonaws.com' || DomainName=='${{ inputs.bucket_name }}.s3.${{ inputs.aws_region }}.amazonaws.com']].Id" --output text)
+        DISTRIBUTION_ID=$(aws cloudfront list-distributions --query "DistributionList.Items[?Origins.Items[?DomainName=='$BUCKET.s3.amazonaws.com' || DomainName=='$BUCKET.s3.$REGION.amazonaws.com']].Id" --output text)
 
-        if [ -z "$DISTRIBUTION_ID" ]; then
-          echo "⚠️  No CloudFront distribution found for bucket: ${{ inputs.bucket_name }}"
+        if [ -z "$DISTRIBUTION_ID" ] || [ "$DISTRIBUTION_ID" = "None" ]; then
+          echo "⚠️  No CloudFront distribution found for bucket: $BUCKET"
           echo "Skipping cache invalidation..."
-        else
-          echo "✅ Found CloudFront distribution: $DISTRIBUTION_ID"
-          echo "🚀 Creating cache invalidation..."
-          aws cloudfront create-invalidation --distribution-id $DISTRIBUTION_ID --paths "/*"
-          echo "✅ Cache invalidation completed!"
+          exit 0
         fi
+
+        echo "✅ Found CloudFront distribution: $DISTRIBUTION_ID"
+        echo "🚀 Creating cache invalidation..."
+        INVALIDATION_ID=$(aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*" --query "Invalidation.Id" --output text)
+        echo "⏳ Waiting for invalidation $INVALIDATION_ID..."
+        # O waiter da AWS desiste em 10 minutos; tenta duas vezes antes de falhar.
+        for attempt in 1 2; do
+          if aws cloudfront wait invalidation-completed --distribution-id "$DISTRIBUTION_ID" --id "$INVALIDATION_ID"; then
+            echo "✅ Cache invalidation completed ($INVALIDATION_ID)"
+            exit 0
+          fi
+          echo "Ainda não terminou (tentativa $attempt)."
+        done
+        STATUS=$(aws cloudfront get-invalidation --distribution-id "$DISTRIBUTION_ID" --id "$INVALIDATION_ID" --query "Invalidation.Status" --output text)
+        echo "::error::Invalidação $INVALIDATION_ID não terminou em 20 minutos (status: $STATUS)"
+        exit 1
+
+    - name: Clean up old hashed assets
+      shell: bash
+      env:
+        DIST: ${{ inputs.dist_folder }}
+        HASHED: ${{ inputs.hashed_folder }}
+        BUCKET: ${{ inputs.bucket_name }}
+        RETENTION_DAYS: ${{ inputs.retention_days }}
+      run: bash "${{ github.action_path }}/cleanup-hashed.sh" "$BUCKET" "./$DIST" "$HASHED" "$RETENTION_DAYS"
